@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from app.artcraft import create_artcraft_router
 from app.assistant.router import create_assistant_router
 from app.comfy.client import ComfyUIClient
-from app.config import settings
+from app.config import resolve_ai_engine_config, settings
 from app.db import StudioDatabase
 from app.downloads.manager import ModelDownloadManager, get_disk_status
 from app.runs.tracker import RunExecutionTracker
@@ -70,10 +70,15 @@ class ImportAssetUrlRequest(BaseModel):
 class UpdateSettingsRequest(BaseModel):
     hf_token: str | None = None
     civitai_token: str | None = None
+    gemini_api_key: str | None = None
+    openai_api_key: str | None = None
     comfyui_url: str | None = None
     default_segment_seconds: int | None = None
+    ai_engine_provider: str | None = None
     ai_engine_url: str | None = None
     ai_engine_model: str | None = None
+    ai_engine_api_key: str | None = None
+    strata_api_key: str | None = None
 
 
 @app.get("/api/health")
@@ -357,6 +362,7 @@ async def cancel_download(download_id: str) -> dict[str, Any]:
 @app.post("/api/assets/upload")
 async def upload_asset(file: UploadFile = File(...)) -> dict[str, Any]:
     import urllib.parse
+    import uuid
 
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing filename")
@@ -377,6 +383,20 @@ async def upload_asset(file: UploadFile = File(...)) -> dict[str, Any]:
     sample_dir.mkdir(parents=True, exist_ok=True)
     (sample_dir / Path(actual_name).name).write_bytes(content)
 
+    ext = Path(actual_name).suffix.lower()
+    media_kind = "video" if ext in (".mp4", ".webm", ".mov", ".mkv") else "image"
+    media_token = f"m_{uuid.uuid4().hex[:24]}"
+    db.save_artcraft_media(
+        token=media_token,
+        filename=actual_name,
+        subfolder=res.get("subfolder", ""),
+        folder_type=res.get("type", "input"),
+        media_class=media_kind,
+        media_type=ext.lstrip(".") or "png",
+        title=safe_name,
+        is_user_upload=False,
+    )
+
     qs = urllib.parse.urlencode(
         {"filename": actual_name, "subfolder": res.get("subfolder", ""), "type": res.get("type", "input")}
     )
@@ -385,6 +405,8 @@ async def upload_asset(file: UploadFile = File(...)) -> dict[str, Any]:
         "filename": actual_name,
         "subfolder": res.get("subfolder", ""),
         "type": res.get("type", "input"),
+        "media_kind": media_kind,
+        "media_file_token": media_token,
         "url": f"/api/view?{qs}",
     }
 
@@ -393,6 +415,7 @@ async def upload_asset(file: UploadFile = File(...)) -> dict[str, Any]:
 async def import_asset_from_url(req: ImportAssetUrlRequest) -> dict[str, Any]:
     import hashlib
     import re
+    import uuid
     from urllib.parse import urlparse
 
     import httpx
@@ -404,6 +427,10 @@ async def import_asset_from_url(req: ImportAssetUrlRequest) -> dict[str, Any]:
     host = (parsed.hostname or "").lower()
     if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
         raise HTTPException(status_code=400, detail="Localhost URLs are not allowed")
+
+    # Upgrade direct Google Photos CDN URLs (lh3.googleusercontent.com) to full resolution (=d)
+    if "lh3.googleusercontent.com" in host and "=" in raw_url.split("/")[-1]:
+        raw_url = raw_url.rsplit("=", 1)[0] + "=d"
 
     headers = {
         "User-Agent": (
@@ -422,25 +449,28 @@ async def import_asset_from_url(req: ImportAssetUrlRequest) -> dict[str, Any]:
         content_type = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
         content = resp.content
 
-        # Support Google Photos shared links (photos.app.goo.gl / photos.google.com) via og:image
+        # Support Google Photos shared links (photos.app.goo.gl / photos.google.com) via og:video / og:image
         if content_type == "text/html":
             html_text = resp.text
-            og_match = re.search(
-                r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-                html_text,
-                re.IGNORECASE,
-            ) or re.search(
-                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
-                html_text,
-                re.IGNORECASE,
+            og_match = (
+                re.search(
+                    r'<meta[^>]+property=["\']og:(?:video|image)["\'][^>]+content=["\']([^"\']+)["\']',
+                    html_text,
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:(?:video|image)["\']',
+                    html_text,
+                    re.IGNORECASE,
+                )
             )
             if not og_match:
                 raise HTTPException(
                     status_code=400,
-                    detail="URL returned an HTML page without a direct media or og:image preview. Right-click the photo and select 'Copy image' or 'Copy image address'.",
+                    detail="URL returned an HTML page without a direct media or og:image preview. Drag the photo directly or right-click and select 'Copy image address'.",
                 )
             media_url = og_match.group(1).replace("&amp;", "&")
-            if "lh3.googleusercontent.com" in media_url and "=" in media_url:
+            if "lh3.googleusercontent.com" in media_url and "=" in media_url.split("/")[-1]:
                 media_url = media_url.rsplit("=", 1)[0] + "=d"
             resp2 = await client.get(media_url)
             resp2.raise_for_status()
@@ -497,12 +527,24 @@ async def import_asset_from_url(req: ImportAssetUrlRequest) -> dict[str, Any]:
         {"filename": actual_name, "subfolder": res.get("subfolder", ""), "type": res.get("type", "input")}
     )
     media_kind = "video" if ext in (".mp4", ".webm", ".mov", ".mkv") else "image"
+    media_token = f"m_{uuid.uuid4().hex[:24]}"
+    db.save_artcraft_media(
+        token=media_token,
+        filename=actual_name,
+        subfolder=res.get("subfolder", ""),
+        folder_type=res.get("type", "input"),
+        media_class=media_kind,
+        media_type=ext.lstrip(".") or "jpg",
+        title=safe_name,
+        is_user_upload=False,
+    )
     return {
         "name": actual_name,
         "filename": actual_name,
         "subfolder": res.get("subfolder", ""),
         "type": res.get("type", "input"),
         "media_kind": media_kind,
+        "media_file_token": media_token,
         "url": f"/api/view?{qs}",
     }
 
@@ -607,21 +649,54 @@ async def proxy_comfy_view(
     subfolder: str = Query(""),
     type: str = Query("output"),
 ) -> Response:
+    clean_filename = filename.split("?")[0]
+    clean_subfolder = subfolder.split("?")[0]
+    clean_type = type.split("?")[0] or "output"
+    if clean_type == "cloud_output":
+        candidate = settings.cloud_outputs_dir / Path(clean_filename).name
+        if candidate.is_file():
+            media_type, _ = mimetypes.guess_type(str(candidate))
+            return FileResponse(
+                candidate,
+                media_type=media_type or "image/png",
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Cross-Origin-Resource-Policy": "cross-origin",
+                },
+            )
     try:
         content, content_type = await comfy_client.fetch_view(
-            filename=filename, subfolder=subfolder, folder_type=type
+            filename=clean_filename, subfolder=clean_subfolder, folder_type=clean_type
         )
-        return Response(content=content, media_type=content_type)
+        if not content_type or content_type == "application/octet-stream":
+            guessed, _ = mimetypes.guess_type(clean_filename)
+            content_type = guessed or "image/png"
+        return Response(
+            content=content,
+            media_type=content_type,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Cross-Origin-Resource-Policy": "cross-origin",
+            },
+        )
     except Exception as exc:
-        safe_name = Path(filename).name
+        safe_name = Path(clean_filename).name
         for fallback_dir in (
+            settings.cloud_outputs_dir,
             settings.data_dir / "sample_inputs",
             settings.data_dir / "stitched_outputs",
         ):
             candidate = fallback_dir / safe_name
             if candidate.is_file():
                 media_type, _ = mimetypes.guess_type(str(candidate))
-                return FileResponse(candidate, media_type=media_type or "application/octet-stream")
+                return FileResponse(
+                    candidate,
+                    media_type=media_type or "image/png",
+                    headers={
+                        "Access-Control-Allow-Origin": "*",
+                        "Cross-Origin-Resource-Policy": "cross-origin",
+                    },
+                )
         raise HTTPException(status_code=404, detail=f"Media not found: {exc}") from exc
 
 
@@ -629,12 +704,13 @@ async def proxy_comfy_view(
 async def get_settings() -> dict[str, Any]:
     hf = db.get_setting("hf_token") or settings.hf_token or ""
     civ = db.get_setting("civitai_token") or settings.civitai_token or ""
+    gem = db.get_setting("gemini_api_key") or settings.gemini_api_key or ""
+    oai = db.get_setting("openai_api_key") or settings.openai_api_key or ""
     custom_comfy_url = db.get_setting("comfyui_url")
     effective_comfy_url = comfy_client.base_url
     default_seg_sec = int(db.get_setting("default_segment_seconds") or settings.default_segment_seconds)
-    custom_ai_url = db.get_setting("ai_engine_url")
-    effective_ai_url = custom_ai_url or settings.ai_engine_url
-    effective_ai_model = db.get_setting("ai_engine_model") or settings.ai_engine_model
+    ai_cfg = resolve_ai_engine_config(db)
+    ai_key = ai_cfg["api_key"]
     return {
         "studio_host": settings.host,
         "studio_port": settings.port,
@@ -642,17 +718,29 @@ async def get_settings() -> dict[str, Any]:
         "default_comfyui_url": settings.comfyui_base_url,
         "is_custom_comfyui_url": bool(custom_comfy_url),
         "default_segment_seconds": default_seg_sec,
-        "ai_engine_url": effective_ai_url,
-        "default_ai_engine_url": settings.ai_engine_url,
-        "is_custom_ai_engine_url": bool(custom_ai_url),
-        "ai_engine_model": effective_ai_model,
-        "default_ai_engine_model": settings.ai_engine_model,
+        "ai_engine_provider": ai_cfg["provider"],
+        "default_ai_engine_provider": ai_cfg["default_provider"],
+        "ai_engine_url": ai_cfg["url"],
+        "default_ai_engine_url": ai_cfg["default_url"],
+        "is_custom_ai_engine_url": ai_cfg["is_custom_url"],
+        "ai_engine_model": ai_cfg["model"],
+        "default_ai_engine_model": ai_cfg["default_model"],
+        "strata_default_url": settings.strata_default_url,
+        "strata_default_model": settings.strata_default_model,
+        "lemonade_default_url": settings.ai_engine_url,
+        "lemonade_default_model": settings.ai_engine_model,
+        "has_ai_engine_api_key": bool(ai_key),
+        "ai_engine_api_key_masked": f"{ai_key[:8]}...{ai_key[-4:]}" if len(ai_key) > 12 else ("***" if ai_key else ""),
         "models_root": str(settings.models_root),
         "data_dir": str(settings.data_dir),
         "has_hf_token": bool(hf),
         "hf_token_masked": f"{hf[:4]}...{hf[-4:]}" if len(hf) > 8 else ("***" if hf else ""),
         "has_civitai_token": bool(civ),
         "civitai_token_masked": f"{civ[:4]}...{civ[-4:]}" if len(civ) > 8 else ("***" if civ else ""),
+        "has_gemini_api_key": bool(gem),
+        "gemini_api_key_masked": f"{gem[:4]}...{gem[-4:]}" if len(gem) > 8 else ("***" if gem else ""),
+        "has_openai_api_key": bool(oai),
+        "openai_api_key_masked": f"{oai[:4]}...{oai[-4:]}" if len(oai) > 8 else ("***" if oai else ""),
     }
 
 
@@ -662,6 +750,10 @@ async def update_settings(req: UpdateSettingsRequest) -> dict[str, Any]:
         db.set_setting("hf_token", req.hf_token.strip())
     if req.civitai_token is not None:
         db.set_setting("civitai_token", req.civitai_token.strip())
+    if req.gemini_api_key is not None:
+        db.set_setting("gemini_api_key", req.gemini_api_key.strip())
+    if req.openai_api_key is not None:
+        db.set_setting("openai_api_key", req.openai_api_key.strip())
     if req.comfyui_url is not None:
         cleaned_url = req.comfyui_url.strip().rstrip("/")
         if cleaned_url and cleaned_url != settings.comfyui_base_url.rstrip("/"):
@@ -673,31 +765,45 @@ async def update_settings(req: UpdateSettingsRequest) -> dict[str, Any]:
     if req.default_segment_seconds is not None:
         if req.default_segment_seconds > 0:
             db.set_setting("default_segment_seconds", str(req.default_segment_seconds))
+    if req.ai_engine_provider is not None:
+        cleaned_p = req.ai_engine_provider.strip().lower()
+        if cleaned_p in ("strata", "lemonade"):
+            db.set_setting("ai_engine_provider", cleaned_p)
+    active_provider = (db.get_setting("ai_engine_provider") or settings.ai_engine_provider or "lemonade").strip().lower()
+    provider_default_url = (settings.strata_default_url if active_provider == "strata" else settings.ai_engine_url).rstrip("/")
+    provider_default_model = settings.strata_default_model if active_provider == "strata" else settings.ai_engine_model
     if req.ai_engine_url is not None:
         cleaned_ai = req.ai_engine_url.strip().rstrip("/")
-        if cleaned_ai and cleaned_ai != settings.ai_engine_url.rstrip("/"):
+        if cleaned_ai and cleaned_ai != provider_default_url:
             db.set_setting("ai_engine_url", cleaned_ai)
         else:
             db.delete_setting("ai_engine_url")
     if req.ai_engine_model is not None:
         cleaned_m = req.ai_engine_model.strip()
-        if cleaned_m and cleaned_m != settings.ai_engine_model:
+        if cleaned_m and cleaned_m != provider_default_model:
             db.set_setting("ai_engine_model", cleaned_m)
         else:
             db.delete_setting("ai_engine_model")
+    raw_ai_key = req.ai_engine_api_key if req.ai_engine_api_key is not None else req.strata_api_key
+    if raw_ai_key is not None:
+        db.set_setting("ai_engine_api_key", raw_ai_key.strip())
     return await get_settings()
 
 
 @app.get("/api/assistant/status")
 async def get_assistant_status() -> dict[str, Any]:
-    url = (db.get_setting("ai_engine_url") or settings.ai_engine_url).rstrip("/")
-    model = db.get_setting("ai_engine_model") or settings.ai_engine_model
+    ai_cfg = resolve_ai_engine_config(db)
+    url = ai_cfg["url"]
+    model = ai_cfg["model"]
+    provider = ai_cfg["provider"]
+    api_key = ai_cfg["api_key"]
     online = False
     available_models: list[str] = []
     error = None
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
         async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.get(f"{url}/models")
+            resp = await client.get(f"{url}/models", headers=headers)
             if resp.status_code == 200:
                 online = True
                 data = resp.json()
@@ -705,9 +811,12 @@ async def get_assistant_status() -> dict[str, Any]:
                 available_models = [
                     m["id"] for m in items if isinstance(m, dict) and "id" in m
                 ]
+            else:
+                error = f"HTTP {resp.status_code}"
     except Exception as exc:
         error = str(exc)
     return {
+        "provider": provider,
         "online": online,
         "url": url,
         "active_model": model,
@@ -738,6 +847,18 @@ app.include_router(
         run_tracker=run_tracker,
     )
 )
+
+# Register WASM MIME type and mount the 8 Craft Suite WASM web apps under /craft/<app>
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("text/javascript", ".js")
+
+craft_apps_root = Path("/Fast/AI/devel/Artcraft-2/craft-apps")
+if craft_apps_root.is_dir():
+    app.mount(
+        "/craft",
+        StaticFiles(directory=str(craft_apps_root), html=True),
+        name="craft-apps",
+    )
 
 # Mount built frontend if dist exists
 frontend_dist = settings.frontend_dist_dir

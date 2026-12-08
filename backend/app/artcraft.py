@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
 import random
+import time
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -10,6 +12,13 @@ from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
 
+from app.cloud_providers import (
+    CLOUD_IMAGE_MODELS,
+    generate_gemini_image,
+    generate_openai_image,
+    resolve_cloud_model,
+    save_cloud_output,
+)
 from app.comfy.client import ComfyUIClient
 from app.config import settings
 from app.db import StudioDatabase
@@ -114,17 +123,15 @@ def create_artcraft_router(
         return f"{scheme}://{host}"
 
     def _build_media_file_info(rec: dict[str, Any], base_url: str) -> dict[str, Any]:
-        qs = urllib.parse.urlencode(
-            {
-                "filename": rec["filename"],
-                "subfolder": rec.get("subfolder") or "",
-                "type": rec.get("folder_type") or "output",
-            }
-        )
-        cdn_url = f"{base_url}/api/view?{qs}"
-        iso_ts = _iso_from_ts(rec.get("created_at"))
         mclass = rec.get("media_class") or "image"
         mtype = rec.get("media_type") or "png"
+        raw_filename = Path(rec["filename"]).name
+        if "." not in raw_filename:
+            raw_filename = f"{raw_filename}.{mtype}"
+        safe_url_name = urllib.parse.quote(raw_filename)
+        cdn_url = f"{base_url}/v1/media_cdn/{rec['token']}/{safe_url_name}"
+        iso_ts = _iso_from_ts(rec.get("created_at"))
+        is_upload = bool(rec.get("is_user_upload"))
 
         video_previews = None
         if mclass == "video":
@@ -139,12 +146,15 @@ def create_artcraft_router(
             "token": rec["token"],
             "media_class": mclass,
             "media_type": mtype,
+            "origin_category": "upload" if is_upload else "generation",
             "maybe_engine_category": "object" if mclass in ("mesh", "splat") else None,
             "maybe_animation_type": None,
             "maybe_batch_token": None,
             "maybe_scene_source_media_file_token": None,
+            "public_bucket_url": cdn_url,
             "media_links": {
                 "cdn_url": cdn_url,
+                "thumbnail_template": cdn_url if mclass == "image" else None,
                 "maybe_thumbnail_template": cdn_url if mclass == "image" else None,
                 "maybe_video_previews": video_previews,
             },
@@ -161,7 +171,7 @@ def create_artcraft_router(
                 "default_avatar": {"image_index": 0, "color_index": 0},
             },
             "creator_set_visibility": "private",
-            "is_user_upload": bool(rec.get("is_user_upload")),
+            "is_user_upload": is_upload,
             "is_intermediate_system_file": False,
             "maybe_title": rec.get("title") or rec["filename"],
             "maybe_text_transcript": None,
@@ -178,6 +188,56 @@ def create_artcraft_router(
             "updated_at": iso_ts,
             "maybe_moderator_fields": None,
         }
+
+    @router.get("/v1/media_cdn/{token}")
+    @router.get("/v1/media_cdn/{token}/{filename:path}")
+    async def v1_serve_media_cdn(token: str, filename: str = "") -> Response:
+        clean_token = token.split("?")[0]
+        rec = db.get_artcraft_media(clean_token)
+        if not rec:
+            for r in db.list_runs(limit=100):
+                if r.get("status") == "completed":
+                    cand = _ensure_run_media_registered(r)
+                    if cand and cand.get("token") == clean_token:
+                        rec = cand
+                        break
+        if not rec:
+            raise HTTPException(status_code=404, detail=f"Media token not found: {clean_token}")
+        try:
+            if rec.get("folder_type") == "cloud_output":
+                local_file = settings.cloud_outputs_dir / Path(rec["filename"]).name
+                if not local_file.is_file():
+                    raise FileNotFoundError(f"Cloud output not found: {local_file.name}")
+                content = local_file.read_bytes()
+                content_type = ""
+            else:
+                content, content_type = await comfy_client.fetch_view(
+                    filename=rec["filename"],
+                    subfolder=rec.get("subfolder") or "",
+                    folder_type=rec.get("folder_type") or "output",
+                )
+            mtype = rec.get("media_type") or "png"
+            mclass = rec.get("media_class") or "image"
+            if not content_type or content_type == "application/octet-stream":
+                if mclass == "image":
+                    content_type = "image/jpeg" if mtype in ("jpg", "jpeg") else f"image/{mtype}"
+                elif mclass == "video":
+                    content_type = f"video/{mtype}"
+                elif mclass == "audio":
+                    content_type = f"audio/{mtype}"
+                elif mtype == "glb":
+                    content_type = "model/gltf-binary"
+            return Response(
+                content=content,
+                media_type=content_type,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Cross-Origin-Resource-Policy": "cross-origin",
+                    "Cache-Control": "public, max-age=3600",
+                },
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"Media file unavailable: {exc}") from exc
 
     async def _list_candidate_templates() -> tuple[list[TemplateSummary], dict[str, Any]]:
         obj_info: dict[str, Any] = {}
@@ -301,6 +361,19 @@ def create_artcraft_router(
             "plan": "local",
         }
 
+    @router.get("/v1/billing/active_subscriptions")
+    async def v1_active_subscriptions() -> dict[str, Any]:
+        return {
+            "success": True,
+            "active_subscriptions": [],
+            "maybe_loyalty_program": "contributor",
+        }
+
+    @router.post("/v1/user/logout")
+    @router.post("/v1/logout")
+    async def v1_logout() -> dict[str, Any]:
+        return {"success": True}
+
     @router.post("/v1/analytics/{rest:path}")
     async def v1_analytics(rest: str) -> dict[str, Any]:
         return {"success": True}
@@ -309,12 +382,48 @@ def create_artcraft_router(
     @router.get("/v1/omni_gen/models/image")
     async def v1_omni_models_image() -> dict[str, Any]:
         candidates, obj_info = await _list_candidate_templates()
-        image_templates = [t for t in candidates if t.media_type == "image"]
+        image_templates = [
+            t
+            for t in candidates
+            if t.media_type == "image" and not t.id.endswith("background_removal")
+        ]
         if not image_templates:
             image_templates = [inspector.get_template("image_z_image_turbo")]
 
         models: list[dict[str, Any]] = []
         provider_models: list[dict[str, Any]] = []
+
+        for cm in CLOUD_IMAGE_MODELS:
+            entry = {
+                "model": cm["id"],
+                "model_creator": cm["provider"],
+                "full_name": f"☁ {cm['title']} [{cm['provider'].title()}]",
+                "text_prompt_supported": True,
+                "text_prompt_max_length": 4000,
+                "negative_text_prompt_supported": False,
+                "negative_text_prompt_max_length": 0,
+                "image_refs_supported": cm["supports_refs"],
+                "image_refs_max": cm["max_refs"],
+                "aspect_ratio_options": [
+                    "square",
+                    "wide_sixteen_by_nine",
+                    "tall_nine_by_sixteen",
+                    "four_by_three",
+                    "three_by_four",
+                ],
+                "aspect_ratio_default": "square",
+                "resolution_options": ["seven_twenty_p", "ten_eighty_p"],
+                "resolution_default": "ten_eighty_p",
+                "quality_options": ["standard"],
+                "default_quality": "standard",
+                "batch_size_min": 1,
+                "batch_size_max": 1,
+                "batch_size_options": [1],
+                "batch_size_default": 1,
+                "is_disabled": False,
+            }
+            models.append(entry)
+            provider_models.append({"model": cm["id"]})
 
         for t in image_templates[:40]:
             try:
@@ -532,6 +641,7 @@ def create_artcraft_router(
         }
 
     # --- Media File Uploads from ArtCraft Canvas / References ---
+    @router.post("/v1/image_studio/scene_snapshot")
     @router.post("/v1/media_files/upload")
     @router.post("/v1/media_files/upload/{subpath:path}")
     async def v1_upload_media_file(
@@ -540,17 +650,59 @@ def create_artcraft_router(
         file: UploadFile | None = File(default=None),
     ) -> dict[str, Any]:
         media_token = f"m_{uuid.uuid4().hex[:24]}"
-        if file and file.filename:
-            safe_name = f"artcraft_{media_token}_{Path(file.filename).name}"
-            content = await file.read()
+        upload_obj: UploadFile | None = file
+        title_override: str | None = None
+        if upload_obj is None:
+            try:
+                form = await request.form()
+                title_val = form.get("maybe_title")
+                if isinstance(title_val, str) and title_val:
+                    title_override = title_val
+                for field_key in ("file", "snapshot", "screenshot", "video", "image", "asset"):
+                    cand = form.get(field_key)
+                    if hasattr(cand, "read"):
+                        upload_obj = cand  # type: ignore[assignment]
+                        break
+                if upload_obj is None:
+                    for val in form.values():
+                        if hasattr(val, "read"):
+                            upload_obj = val  # type: ignore[assignment]
+                            break
+            except Exception:
+                pass
+
+        if upload_obj is not None:
+            raw_name = Path(getattr(upload_obj, "filename", "") or "upload.png").name
+            ctype = (getattr(upload_obj, "content_type", "") or "image/png").lower()
+            ext_by_mime = {
+                "image/png": ".png",
+                "image/jpeg": ".jpg",
+                "image/jpg": ".jpg",
+                "image/webp": ".webp",
+                "image/gif": ".gif",
+                "video/mp4": ".mp4",
+                "video/webm": ".webm",
+                "video/quicktime": ".mov",
+                "audio/mpeg": ".mp3",
+                "audio/wav": ".wav",
+                "model/gltf-binary": ".glb",
+            }
+            if "." not in raw_name:
+                ext = ext_by_mime.get(ctype) or (
+                    ".mp4" if "video" in subpath else (".mp3" if "audio" in subpath else ".png")
+                )
+                raw_name = f"{raw_name}{ext}"
+            safe_name = f"artcraft_{media_token}_{raw_name}"
+            content = await upload_obj.read()
             if content:
                 res = await comfy_client.upload_image(
                     filename=safe_name,
                     content=content,
-                    content_type=file.content_type or "image/png",
+                    content_type=ctype or "image/png",
                 )
                 saved_name = res.get("name", safe_name)
-                mclass, mtype = _ext_to_media_type(saved_name, "image")
+                default_kind = "video" if "video" in subpath else ("audio" if "audio" in subpath else "image")
+                mclass, mtype = _ext_to_media_type(saved_name, default_kind)
                 db.save_artcraft_media(
                     token=media_token,
                     filename=saved_name,
@@ -558,23 +710,103 @@ def create_artcraft_router(
                     folder_type=res.get("type", "input"),
                     media_class=mclass,
                     media_type=mtype,
-                    title=file.filename,
+                    title=title_override or raw_name,
                     is_user_upload=True,
                 )
-        return {"success": True, "media_file_token": media_token}
+        return {
+            "success": True,
+            "media_file_token": media_token,
+            "snapshot_media_token": media_token,
+        }
 
     # --- OmniGen Generation Execution ---
-    async def _resolve_template_id(requested_model: str | None, modality: str) -> str:
-        if requested_model:
+    async def _resolve_template_id(
+        requested_model: str | None,
+        modality: str,
+        has_image_refs: bool = False,
+        remove_background: bool = False,
+        obj_info: dict[str, Any] | None = None,
+    ) -> str:
+        target_media = "3d" if modality in ("mesh", "splat") else modality
+
+        if remove_background or requested_model in (
+            "remove_background",
+            "birefnet",
+            "qwen_bg_removal",
+            "image_qwen_image_2_1_background_removal",
+        ):
+            for bg_id in (
+                "image_qwen_image_2_1_background_removal",
+                "image_qwen_image_2_1_image_edit",
+                "image_qwen_image_edit_2509",
+            ):
+                try:
+                    inspector.get_template(bg_id)
+                    return bg_id
+                except KeyError:
+                    pass
+
+        # If image references are provided for image modality (edit/inpaint/angles),
+        # ensure we use a template that actually accepts image inputs.
+        if modality == "image" and has_image_refs:
+            if requested_model:
+                try:
+                    t = inspector.get_template(
+                        requested_model,
+                        installed_ids=db.list_installed_ids(),
+                        favorite_ids=db.list_favorite_ids(),
+                    )
+                    if t.media_type == "image" and not requested_model.endswith("background_removal"):
+                        wf, _ = inspector.load_workflow_json(requested_model)
+                        params = extract_template_parameters(wf, obj_info or {})
+                        if any(p.param_type == "image" for p in params):
+                            return requested_model
+                except Exception:
+                    pass
+
+            for edit_id in (
+                "image_qwen_image_2_1_image_edit",
+                "image_qwen_image_edit_2509",
+                "image_flux_kontext_dev",
+            ):
+                try:
+                    t = inspector.get_template(
+                        edit_id,
+                        installed_ids=db.list_installed_ids(),
+                        favorite_ids=db.list_favorite_ids(),
+                    )
+                    if t.status == "ready" or t.installed or t.favorite:
+                        return edit_id
+                except KeyError:
+                    pass
             try:
-                inspector.get_template(requested_model)
-                return requested_model
+                inspector.get_template("image_qwen_image_2_1_image_edit")
+                return "image_qwen_image_2_1_image_edit"
             except KeyError:
                 pass
+
+        if requested_model:
+            try:
+                t = inspector.get_template(
+                    requested_model,
+                    installed_ids=db.list_installed_ids(),
+                    favorite_ids=db.list_favorite_ids(),
+                )
+                if t.media_type == target_media:
+                    if modality == "image" and not has_image_refs and requested_model.endswith("background_removal"):
+                        pass
+                    else:
+                        return requested_model
+            except KeyError:
+                pass
+
         # Map ArtCraft built-in canonical model names or empty model to best local template
         candidates, _ = await _list_candidate_templates()
-        target_media = "3d" if modality in ("mesh", "splat") else modality
         matching = [t for t in candidates if t.media_type == target_media and t.status == "ready"]
+        if modality == "image" and not has_image_refs:
+            t2i_pref = [t for t in matching if t.id in ("image_z_image_turbo", "image_krea2_turbo_t2i")]
+            if t2i_pref:
+                return t2i_pref[0].id
         if matching:
             return matching[0].id
         fallbacks = {
@@ -590,9 +822,135 @@ def create_artcraft_router(
     async def v1_omni_generate(modality: str, request: Request) -> dict[str, Any]:
         body: dict[str, Any] = await request.json()
         requested_model = body.get("model")
-        template_id = await _resolve_template_id(requested_model, modality)
+
+        # Gather uploaded reference images / keyframes / videos from ArtCraft
+        img_tokens: list[str] = []
+        for field_name in (
+            "image_media_tokens",
+            "reference_image_media_tokens",
+        ):
+            val = body.get(field_name)
+            if isinstance(val, list):
+                img_tokens.extend(str(x) for x in val if x)
+        for single_field in (
+            "start_frame_image_media_token",
+            "front_image_media_token",
+            "image_media_token",
+            "scene_image_media_token",
+            "canvas_image_media_token",
+        ):
+            val = body.get(single_field)
+            if isinstance(val, str) and val:
+                img_tokens.insert(0, val)
+
+        is_bg_removal = bool(body.get("remove_background"))
+
+        cloud_model = resolve_cloud_model(requested_model) if modality == "image" else None
+        if cloud_model is not None:
+            prompt_text = body.get("prompt") or ""
+            if is_bg_removal and not prompt_text:
+                prompt_text = "Remove the background cleanly and isolate the main subject."
+            aspect_ratio = body.get("aspect_ratio")
+            run_id = f"run-{uuid.uuid4().hex[:12]}"
+            db.create_run(
+                {
+                    "id": run_id,
+                    "template_id": cloud_model["id"],
+                    "template_title": cloud_model["title"],
+                    "status": "running",
+                    "progress_step": 1,
+                    "progress_total": 2,
+                    "current_node": f"{cloud_model['provider']}:{cloud_model['api_model']}",
+                    "fields": {"prompt": prompt_text, "ref_tokens": img_tokens},
+                    "api_prompt": {},
+                    "outputs": [],
+                    "created_at": time.time(),
+                }
+            )
+
+            async def _run_cloud_job() -> None:
+                try:
+                    ref_images: list[tuple[bytes, str]] = []
+                    for tok in img_tokens[: cloud_model["max_refs"] or 4]:
+                        media_rec = db.get_artcraft_media(tok)
+                        if not media_rec or not media_rec.get("filename"):
+                            continue
+                        if media_rec.get("folder_type") == "cloud_output":
+                            fpath = settings.cloud_outputs_dir / Path(media_rec["filename"]).name
+                            if fpath.is_file():
+                                mtype = media_rec.get("media_type") or "png"
+                                ref_images.append((fpath.read_bytes(), f"image/{'jpeg' if mtype == 'jpg' else mtype}"))
+                        else:
+                            img_bytes, ctype = await comfy_client.fetch_view(
+                                filename=media_rec["filename"],
+                                subfolder=media_rec.get("subfolder") or "",
+                                folder_type=media_rec.get("folder_type") or "input",
+                            )
+                            ref_images.append((img_bytes, ctype or "image/png"))
+
+                    if cloud_model["provider"] == "gemini":
+                        api_key = db.get_setting("gemini_api_key") or settings.gemini_api_key or ""
+                        out_bytes, out_mime = await generate_gemini_image(
+                            api_key=api_key,
+                            api_model=cloud_model["api_model"],
+                            prompt=prompt_text,
+                            ref_images=ref_images,
+                        )
+                    else:
+                        api_key = db.get_setting("openai_api_key") or settings.openai_api_key or ""
+                        out_bytes, out_mime = await generate_openai_image(
+                            api_key=api_key,
+                            api_model=cloud_model["api_model"],
+                            prompt=prompt_text,
+                            ref_images=ref_images,
+                            aspect_ratio=aspect_ratio,
+                        )
+
+                    output_item = save_cloud_output(out_bytes, out_mime, prefix=cloud_model["provider"])
+                    db.update_run(
+                        run_id,
+                        status="completed",
+                        progress_step=2,
+                        progress_total=2,
+                        outputs=[output_item],
+                        completed_at=time.time(),
+                    )
+                except Exception as exc:
+                    db.update_run(
+                        run_id,
+                        status="failed",
+                        error=str(exc),
+                        completed_at=time.time(),
+                    )
+
+            asyncio.create_task(_run_cloud_job())
+            return {
+                "success": True,
+                "inference_job_token": run_id,
+                "all_job_tokens": [run_id],
+            }
+
+        has_angle_adjust = any(
+            body.get(k) is not None and body.get(k) is not False
+            for k in (
+                "adjust_horizontal_angle",
+                "adjust_vertical_angle",
+                "adjust_zoom",
+                "horizontal_angle",
+                "vertical_angle",
+                "zoom",
+            )
+        )
 
         obj_info = await comfy_client.get_object_info()
+        template_id = await _resolve_template_id(
+            requested_model,
+            modality,
+            has_image_refs=bool(img_tokens or has_angle_adjust),
+            remove_background=is_bg_removal,
+            obj_info=obj_info,
+        )
+
         summary = inspector.get_template(
             template_id,
             available_nodes=set(obj_info.keys()),
@@ -607,8 +965,36 @@ def create_artcraft_router(
         parameters = extract_template_parameters(workflow, obj_info)
         overrides: dict[str, Any] = {}
 
-        # 1. Map positive and negative prompts
-        prompt_text = body.get("prompt")
+        # 1. Map positive and negative prompts (including camera angle instructions if present)
+        prompt_text = body.get("prompt") or ""
+        if has_angle_adjust:
+            angle_parts: list[str] = []
+            h_val = body.get("horizontal_angle")
+            if h_val is None and not isinstance(body.get("adjust_horizontal_angle"), bool):
+                h_val = body.get("adjust_horizontal_angle")
+            v_val = body.get("vertical_angle")
+            if v_val is None and not isinstance(body.get("adjust_vertical_angle"), bool):
+                v_val = body.get("adjust_vertical_angle")
+            z_val = body.get("zoom")
+            if z_val is None and not isinstance(body.get("adjust_zoom"), bool):
+                z_val = body.get("adjust_zoom")
+
+            if h_val is not None or body.get("adjust_horizontal_angle"):
+                angle_parts.append(f"horizontal camera angle {h_val or 0} degrees")
+            if v_val is not None or body.get("adjust_vertical_angle"):
+                angle_parts.append(f"vertical camera angle {v_val or 0} degrees")
+            if z_val is not None or body.get("adjust_zoom"):
+                angle_parts.append(f"camera zoom {z_val if z_val is not None else 5}")
+            if angle_parts:
+                angle_instruction = (
+                    "Render the subject from "
+                    + ", ".join(angle_parts)
+                    + ", preserving identity and lighting."
+                )
+                prompt_text = f"{prompt_text}. {angle_instruction}".strip(". ")
+        elif is_bg_removal and not prompt_text:
+            prompt_text = "Remove the background cleanly and isolate the main subject."
+
         neg_text = body.get("negative_prompt")
         multiline_params = [p for p in parameters if p.param_type == "multiline"]
         pos_params = [p for p in multiline_params if "negative" not in p.label.lower()]
@@ -635,23 +1021,6 @@ def create_artcraft_router(
                 overrides[p.key] = int(seed_val)
 
         # 4. Map uploaded reference images / keyframes / videos from ArtCraft
-        img_tokens: list[str] = []
-        for field_name in (
-            "image_media_tokens",
-            "reference_image_media_tokens",
-        ):
-            val = body.get(field_name)
-            if isinstance(val, list):
-                img_tokens.extend(str(x) for x in val if x)
-        for single_field in (
-            "start_frame_image_media_token",
-            "front_image_media_token",
-            "image_media_token",
-        ):
-            val = body.get(single_field)
-            if isinstance(val, str) and val:
-                img_tokens.insert(0, val)
-
         image_params = [p for p in parameters if p.param_type == "image"]
         for idx, tok in enumerate(img_tokens):
             if idx >= len(image_params):
@@ -810,6 +1179,24 @@ def create_artcraft_router(
 
         return {"success": True, "jobs": jobs}
 
+    @router.get("/v1/jobs/batch")
+    async def v1_jobs_batch(request: Request) -> dict[str, Any]:
+        sess = await v1_jobs_session(request)
+        return {"success": True, "job_states": sess.get("jobs", [])}
+
+    @router.get("/v1/jobs/job/{job_token}")
+    async def v1_get_job(job_token: str, request: Request) -> dict[str, Any]:
+        sess = await v1_jobs_session(request)
+        for j in sess.get("jobs", []):
+            if j.get("job_token") == job_token:
+                return {"success": True, "state": j}
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_token}")
+
+    @router.delete("/v1/jobs/job/{job_token}")
+    async def v1_delete_job(job_token: str) -> dict[str, Any]:
+        await run_tracker.cancel_run(job_token)
+        return {"success": True}
+
     @router.get("/v1/media_files/file/{media_token}")
     async def v1_get_media_file(media_token: str, request: Request) -> dict[str, Any]:
         base_url = _public_base(request)
@@ -834,18 +1221,372 @@ def create_artcraft_router(
             await run_tracker.delete_run(rec["run_id"])
         return {"success": True}
 
+    @router.get("/v1/media_files/list")
     @router.get("/v1/media_files/list/user/{user_token}")
-    async def v1_list_user_media_files(user_token: str, request: Request) -> dict[str, Any]:
+    async def v1_list_user_media_files(
+        request: Request, user_token: str = "u_local_comfyui_studio"
+    ) -> dict[str, Any]:
         base_url = _public_base(request)
         for r in db.list_runs(limit=50):
             if r.get("status") == "completed":
                 _ensure_run_media_registered(r)
-        records = db.list_artcraft_media(limit=100)
-        results = [_build_media_file_info(rec, base_url) for rec in records if not rec.get("is_user_upload")]
+        records = db.list_artcraft_media(limit=200)
+        q_classes = request.query_params.get("filter_media_classes")
+        allowed_classes = (
+            {c.strip().lower() for c in q_classes.split(",") if c.strip()}
+            if q_classes
+            else None
+        )
+        uploads_only = request.query_params.get("user_uploads_only") == "true"
+
+        results = []
+        for rec in records:
+            if uploads_only and not rec.get("is_user_upload"):
+                continue
+            mclass = (rec.get("media_class") or "image").lower()
+            if allowed_classes and mclass not in allowed_classes:
+                continue
+            results.append(_build_media_file_info(rec, base_url))
+
         return {
             "success": True,
             "results": results,
+            "media_files": results,
+            "pagination": {"current": 0, "total_page_count": 1},
+        }
+
+    @router.post("/v1/media_files/{rest:path}")
+    async def v1_media_files_post_stub(rest: str = "") -> dict[str, Any]:
+        return {"success": True}
+
+    # --- Local Stubs for Prompts, Projects, Folders, Characters, Tags, Bookmarks & Segmentation ---
+    @router.get("/v1/prompts/{rest:path}")
+    @router.post("/v1/prompts/{rest:path}")
+    async def v1_prompts_stub(rest: str = "") -> dict[str, Any]:
+        return {
+            "success": True,
+            "prompts": [],
+            "results": [],
+            "prompt_token": f"p_{uuid.uuid4().hex[:20]}",
             "pagination": {"current": 1, "total_page_count": 1},
         }
+
+    @router.get("/v1/projects/{rest:path}")
+    @router.post("/v1/projects/{rest:path}")
+    async def v1_projects_stub(rest: str = "") -> dict[str, Any]:
+        return {
+            "success": True,
+            "projects": [],
+            "results": [],
+            "project_token": f"proj_{uuid.uuid4().hex[:20]}",
+            "pagination": {"current": 1, "total_page_count": 1},
+        }
+
+    @router.get("/v1/folders/{rest:path}")
+    @router.post("/v1/folders/{rest:path}")
+    async def v1_folders_stub(rest: str = "") -> dict[str, Any]:
+        return {
+            "success": True,
+            "folders": [],
+            "results": [],
+            "pagination": {"current": 1, "total_page_count": 1},
+        }
+
+    @router.get("/v1/characters/{rest:path}")
+    @router.post("/v1/characters/{rest:path}")
+    async def v1_characters_stub(rest: str = "") -> dict[str, Any]:
+        return {
+            "success": True,
+            "characters": [],
+            "results": [],
+            "pagination": {"current": 1, "total_page_count": 1},
+        }
+
+    @router.get("/v1/tags/{rest:path}")
+    @router.post("/v1/tags/{rest:path}")
+    async def v1_tags_stub(rest: str = "") -> dict[str, Any]:
+        return {
+            "success": True,
+            "tags": [],
+            "results": [],
+        }
+
+    @router.get("/v1/bookmarks/{rest:path}")
+    @router.post("/v1/bookmarks/{rest:path}")
+    async def v1_bookmarks_stub(rest: str = "") -> dict[str, Any]:
+        return {
+            "success": True,
+            "bookmarks": [],
+            "results": [],
+            "pagination": {"current": 1, "total_page_count": 1},
+        }
+
+    @router.post("/v1/segmentation/{rest:path}")
+    async def v1_segmentation_stub(rest: str = "") -> dict[str, Any]:
+        return {"success": True, "masks": []}
+
+    @router.post("/v1/cad/pdf_to_dxf")
+    async def v1_cad_pdf_to_dxf(
+        file: UploadFile = File(...),
+        page: int = 0,
+    ) -> dict[str, Any]:
+        """Extract vector geometry and text from a PDF page into an R2000 DXF file."""
+        import base64
+        import io
+        import ezdxf
+        import pymupdf
+
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty PDF file")
+
+        try:
+            doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid PDF file: {exc}") from exc
+
+        try:
+            page_count = len(doc)
+            if page_count == 0:
+                raise HTTPException(status_code=400, detail="PDF has no pages")
+
+            page_idx = max(0, min(page, page_count - 1))
+            pdf_page = doc[page_idx]
+            page_h = float(pdf_page.rect.height)
+
+            dxf_doc = ezdxf.new("R2000")
+            if "PDF_VECTORS" not in dxf_doc.layers:
+                dxf_doc.layers.add("PDF_VECTORS", color=7)
+            if "PDF_TEXT" not in dxf_doc.layers:
+                dxf_doc.layers.add("PDF_TEXT", color=3)
+            msp = dxf_doc.modelspace()
+
+            vector_count = 0
+            text_count = 0
+
+            def _pt(p: Any) -> tuple[float, float]:
+                return (float(p.x), page_h - float(p.y))
+
+            def _cubic_pts(p0: Any, p1: Any, p2: Any, p3: Any, steps: int = 12) -> list[tuple[float, float]]:
+                pts: list[tuple[float, float]] = []
+                for i in range(steps + 1):
+                    t = i / steps
+                    mt = 1.0 - t
+                    x = (mt**3) * p0.x + 3 * (mt**2) * t * p1.x + 3 * mt * (t**2) * p2.x + (t**3) * p3.x
+                    y = (mt**3) * p0.y + 3 * (mt**2) * t * p1.y + 3 * mt * (t**2) * p2.y + (t**3) * p3.y
+                    pts.append((float(x), page_h - float(y)))
+                return pts
+
+            for drawing in pdf_page.get_drawings():
+                stroke = drawing.get("color")
+                attribs: dict[str, Any] = {"layer": "PDF_VECTORS"}
+                if isinstance(stroke, (tuple, list)) and len(stroke) >= 3:
+                    r, g, b = (
+                        max(0, min(255, int(stroke[0] * 255))),
+                        max(0, min(255, int(stroke[1] * 255))),
+                        max(0, min(255, int(stroke[2] * 255))),
+                    )
+                    attribs["true_color"] = ezdxf.rgb2int((r, g, b))
+
+                for item in drawing.get("items", []):
+                    kind = item[0]
+                    if kind == "l":
+                        msp.add_line(_pt(item[1]), _pt(item[2]), dxfattribs=attribs)
+                        vector_count += 1
+                    elif kind == "re":
+                        rect = item[1]
+                        corners = [
+                            (float(rect.x0), page_h - float(rect.y0)),
+                            (float(rect.x1), page_h - float(rect.y0)),
+                            (float(rect.x1), page_h - float(rect.y1)),
+                            (float(rect.x0), page_h - float(rect.y1)),
+                        ]
+                        msp.add_lwpolyline(corners, close=True, dxfattribs=attribs)
+                        vector_count += 1
+                    elif kind == "qu":
+                        quad = item[1]
+                        corners = [_pt(quad.ul), _pt(quad.ur), _pt(quad.lr), _pt(quad.ll)]
+                        msp.add_lwpolyline(corners, close=True, dxfattribs=attribs)
+                        vector_count += 1
+                    elif kind == "c":
+                        pts = _cubic_pts(item[1], item[2], item[3], item[4])
+                        msp.add_lwpolyline(pts, dxfattribs=attribs)
+                        vector_count += 1
+
+            text_dict = pdf_page.get_text("dict")
+            for block in text_dict.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        txt = (span.get("text") or "").strip()
+                        if not txt:
+                            continue
+                        origin = span.get("origin") or (0.0, 0.0)
+                        size = max(1.0, float(span.get("size") or 8.0) * 0.75)
+                        msp.add_text(
+                            txt,
+                            height=size,
+                            dxfattribs={
+                                "layer": "PDF_TEXT",
+                                "insert": (float(origin[0]), page_h - float(origin[1])),
+                            },
+                        )
+                        text_count += 1
+
+            buf = io.StringIO()
+            dxf_doc.write(buf)
+            dxf_bytes = buf.getvalue().encode("utf-8")
+            stem = Path(file.filename or "schematic.pdf").stem
+            out_name = f"{stem}_p{page_idx + 1}.dxf"
+            return {
+                "success": True,
+                "filename": out_name,
+                "page_count": page_count,
+                "page_index": page_idx,
+                "vector_entities": vector_count,
+                "text_entities": text_count,
+                "is_raster_only": vector_count == 0,
+                "dxf_base64": base64.b64encode(dxf_bytes).decode("ascii"),
+            }
+        finally:
+            doc.close()
+
+    @router.get("/api/cloud/models")
+    async def api_cloud_models() -> dict[str, Any]:
+        gem = db.get_setting("gemini_api_key") or settings.gemini_api_key or ""
+        oai = db.get_setting("openai_api_key") or settings.openai_api_key or ""
+        return {
+            "models": CLOUD_IMAGE_MODELS,
+            "configured": {
+                "gemini": bool(gem),
+                "openai": bool(oai),
+                "comfyui": True,
+            },
+        }
+
+    @router.post("/api/cloud/generate")
+    async def api_cloud_generate(request: Request) -> dict[str, Any]:
+        body: dict[str, Any] = await request.json()
+        model_id = body.get("model") or "gemini:gemini-2.5-flash-image"
+        prompt = (body.get("prompt") or "").strip()
+        aspect_ratio = body.get("aspect_ratio")
+        image_b64 = body.get("image_base64")
+        image_mime = body.get("image_mime") or "image/png"
+
+        ref_images: list[tuple[bytes, str]] = []
+        if isinstance(image_b64, str) and image_b64:
+            raw_b64 = image_b64.split(",", 1)[-1]
+            ref_images.append((base64.b64decode(raw_b64), image_mime))
+
+        cloud_model = resolve_cloud_model(model_id)
+        if cloud_model is not None:
+            if cloud_model["provider"] == "gemini":
+                api_key = db.get_setting("gemini_api_key") or settings.gemini_api_key or ""
+                out_bytes, out_mime = await generate_gemini_image(
+                    api_key=api_key,
+                    api_model=cloud_model["api_model"],
+                    prompt=prompt,
+                    ref_images=ref_images,
+                )
+            else:
+                api_key = db.get_setting("openai_api_key") or settings.openai_api_key or ""
+                out_bytes, out_mime = await generate_openai_image(
+                    api_key=api_key,
+                    api_model=cloud_model["api_model"],
+                    prompt=prompt,
+                    ref_images=ref_images,
+                    aspect_ratio=aspect_ratio,
+                )
+            output_item = save_cloud_output(out_bytes, out_mime, prefix=cloud_model["provider"])
+            return {
+                "success": True,
+                "provider": cloud_model["provider"],
+                "model": cloud_model["id"],
+                "filename": output_item["filename"],
+                "url": output_item["url"],
+                "image_base64": base64.b64encode(out_bytes).decode("ascii"),
+                "mime_type": out_mime,
+            }
+
+        # Fallback: run a local ComfyUI template
+        from app.assistant.router import apply_vram_optimizations, map_intent_to_template_fields
+
+        obj_info = await comfy_client.get_object_info()
+        template_id = await _resolve_template_id(
+            model_id if model_id != "comfyui" else None,
+            "image",
+            has_image_refs=bool(ref_images),
+            remove_background=False,
+            obj_info=obj_info,
+        )
+        workflow, _ = inspector.load_workflow_json(template_id)
+        parameters = extract_template_parameters(workflow, obj_info)
+
+        uploaded_name: str | None = None
+        if ref_images:
+            up_name = f"re_studio_{uuid.uuid4().hex[:12]}.png"
+            res = await comfy_client.upload_image(
+                filename=up_name,
+                content=ref_images[0][0],
+                content_type=ref_images[0][1],
+            )
+            uploaded_name = res.get("name", up_name)
+
+        overrides: dict[str, Any] = map_intent_to_template_fields(
+            template_id=template_id,
+            prompt=prompt,
+            image_filename=uploaded_name,
+            workflow=workflow,
+            obj_info=obj_info,
+        )
+        if prompt and not any("prompt" in k or "text" in k or "on_false" in k or "value" in k for k in overrides):
+            multiline_params = [p for p in parameters if p.param_type == "multiline" and "negative" not in p.label.lower()]
+            if multiline_params:
+                overrides[multiline_params[0].key] = prompt
+        if uploaded_name and not any(k.endswith(".image") for k in overrides):
+            img_params = [p for p in parameters if p.param_type == "image"]
+            for ip in img_params:
+                overrides[ip.key] = uploaded_name
+        for p in parameters:
+            if p.input_name in ("seed", "noise_seed") and p.key not in overrides:
+                overrides[p.key] = random.randint(1, 999_999_999_999)
+
+        api_prompt = compile_workflow_to_api_prompt(workflow, obj_info, field_overrides=overrides)
+        apply_vram_optimizations(api_prompt, available_nodes=set(obj_info.keys()) if obj_info else None)
+        run_record = await run_tracker.start_run(
+            template_id=template_id,
+            template_title=template_id,
+            fields=overrides,
+            api_prompt=api_prompt,
+        )
+        run_id = run_record["id"]
+        for _ in range(180):
+            await asyncio.sleep(1.0)
+            cur = db.get_run(run_id)
+            if not cur:
+                break
+            if cur.get("status") == "completed":
+                outs = cur.get("outputs") or []
+                if not outs:
+                    raise HTTPException(status_code=500, detail="ComfyUI completed without image outputs")
+                first = outs[0]
+                img_bytes, ctype = await comfy_client.fetch_view(
+                    filename=first["filename"],
+                    subfolder=first.get("subfolder") or "",
+                    folder_type=first.get("type") or "output",
+                )
+                return {
+                    "success": True,
+                    "provider": "comfyui",
+                    "model": template_id,
+                    "filename": first["filename"],
+                    "url": first["url"],
+                    "image_base64": base64.b64encode(img_bytes).decode("ascii"),
+                    "mime_type": ctype or "image/png",
+                }
+            if cur.get("status") in ("failed", "cancelled"):
+                raise HTTPException(status_code=500, detail=cur.get("error") or "ComfyUI job failed")
+        raise HTTPException(status_code=504, detail="ComfyUI generation timed out")
 
     return router

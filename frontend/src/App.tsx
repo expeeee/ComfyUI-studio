@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   DownloadJob,
   ExtractedParameter,
@@ -10,7 +10,9 @@ import {
   TemplateSummary,
   UpdateSettingsPayload,
 } from './api'
+import { CopilotPhotoContext, CopilotSidebar } from './CopilotSidebar'
 import { Model3DViewer } from './Model3DViewer'
+import { ModelPrioritiesModal, ModelPrioritiesPanel } from './ModelPrioritiesModal'
 import { PhotoStudio } from './PhotoStudio'
 import { VideoStudio } from './VideoStudio'
 
@@ -75,14 +77,31 @@ export function App() {
   const [runs, setRuns] = useState<RunRecord[]>([])
   const [actionError, setActionError] = useState<string | null>(null)
 
+  const [copilotOpen, setCopilotOpen] = useState<boolean>(true)
+  const [leftPanelTab, setLeftPanelTab] = useState<'catalog' | 'priorities'>('catalog')
+  const [showPrioritiesModal, setShowPrioritiesModal] = useState<boolean>(false)
+  const [copilotExternalRun, setCopilotExternalRun] = useState<{
+    id: string
+    postProcess: string
+    title?: string
+  } | null>(null)
+  const [copilotPromptTrigger, setCopilotPromptTrigger] = useState<{
+    id: number
+    prompt: string
+    forceAutoPilot?: boolean
+  } | null>(null)
+  const photoContextRef = useRef<(() => CopilotPhotoContext | null) | null>(null)
+
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false)
   const [settingsInfo, setSettingsInfo] = useState<SettingsInfo | null>(null)
   const [comfyUrlInput, setComfyUrlInput] = useState<string>('')
   const [hfTokenInput, setHfTokenInput] = useState<string>('')
   const [civitaiTokenInput, setCivitaiTokenInput] = useState<string>('')
   const [segmentSecondsInput, setSegmentSecondsInput] = useState<number>(10)
+  const [aiEngineProviderInput, setAiEngineProviderInput] = useState<'strata' | 'lemonade'>('lemonade')
   const [aiEngineUrlInput, setAiEngineUrlInput] = useState<string>('http://192.168.1.16:13305/v1')
   const [aiEngineModelInput, setAiEngineModelInput] = useState<string>('Qwen3.8-27B-GGUF-Q4_K_M')
+  const [aiEngineApiKeyInput, setAiEngineApiKeyInput] = useState<string>('')
   const [assistantStatus, setAssistantStatus] = useState<any>(null)
   const [savingSettings, setSavingSettings] = useState<boolean>(false)
   const [settingsStatusMsg, setSettingsStatusMsg] = useState<string | null>(null)
@@ -107,6 +126,7 @@ export function App() {
         setComfyUrlInput(data.comfyui_url)
         setSegmentSecondsInput(data.default_segment_seconds || 10)
         setSegmentSeconds(data.default_segment_seconds || 10)
+        if (data.ai_engine_provider) setAiEngineProviderInput(data.ai_engine_provider)
         if (data.ai_engine_url) setAiEngineUrlInput(data.ai_engine_url)
         if (data.ai_engine_model) setAiEngineModelInput(data.ai_engine_model)
       })
@@ -217,10 +237,29 @@ export function App() {
       const r = await fetch('/api/runs?limit=30')
       if (r.ok) {
         const data = await r.json()
-        setRuns(data.runs || [])
+        const list: RunRecord[] = data.runs || []
+        setRuns(list)
+        const runningExternal = list.find((item) =>
+          ['submitting', 'queued', 'running'].includes(item.status),
+        )
+        if (runningExternal) {
+          setActiveRun((prev) =>
+            !prev || !['submitting', 'queued', 'running'].includes(prev.status) || prev.id === runningExternal.id
+              ? runningExternal
+              : prev,
+          )
+        }
       }
     } catch {}
   }
+
+  // Periodically poll runs so external tasks (e.g. from ArtCraft-2) appear live in Studio
+  useEffect(() => {
+    const timer = setInterval(() => {
+      refreshRuns()
+    }, 2500)
+    return () => clearInterval(timer)
+  }, [])
 
   const handleInstallTemplate = async () => {
     if (!detail) return
@@ -497,14 +536,31 @@ export function App() {
     if (settingsInfo) {
       setComfyUrlInput(settingsInfo.comfyui_url)
       setSegmentSecondsInput(settingsInfo.default_segment_seconds || 10)
+      setAiEngineProviderInput(settingsInfo.ai_engine_provider || 'lemonade')
       setAiEngineUrlInput(settingsInfo.ai_engine_url || 'http://192.168.1.16:13305/v1')
       setAiEngineModelInput(settingsInfo.ai_engine_model || 'Qwen3.8-27B-GGUF-Q4_K_M')
     }
+    setAiEngineApiKeyInput('')
     setHfTokenInput('')
     setCivitaiTokenInput('')
     setSettingsStatusMsg(null)
     fetch('/api/assistant/status').then((r) => r.json()).then(setAssistantStatus).catch(() => {})
     setShowSettingsModal(true)
+  }
+
+  const handleAiProviderChange = (nextProvider: 'strata' | 'lemonade') => {
+    setAiEngineProviderInput(nextProvider)
+    const strataUrl = settingsInfo?.strata_default_url || 'http://127.0.0.1:9099/v1'
+    const lemonadeUrl = settingsInfo?.lemonade_default_url || 'http://192.168.1.16:13305/v1'
+    const strataModel = settingsInfo?.strata_default_model || 'auto'
+    const lemonadeModel = settingsInfo?.lemonade_default_model || 'Qwen3.8-27B-GGUF-Q4_K_M'
+    if (nextProvider === 'strata') {
+      if (!aiEngineUrlInput || aiEngineUrlInput === lemonadeUrl) setAiEngineUrlInput(strataUrl)
+      if (!aiEngineModelInput || aiEngineModelInput === lemonadeModel) setAiEngineModelInput(strataModel)
+    } else {
+      if (!aiEngineUrlInput || aiEngineUrlInput === strataUrl) setAiEngineUrlInput(lemonadeUrl)
+      if (!aiEngineModelInput || aiEngineModelInput === strataModel) setAiEngineModelInput(lemonadeModel)
+    }
   }
 
   const handleResetComfyUrl = () => {
@@ -527,8 +583,12 @@ export function App() {
       const payload: UpdateSettingsPayload = {
         comfyui_url: comfyUrlInput.trim(),
         default_segment_seconds: Number(segmentSecondsInput) || 10,
+        ai_engine_provider: aiEngineProviderInput,
         ai_engine_url: aiEngineUrlInput.trim(),
         ai_engine_model: aiEngineModelInput.trim(),
+      }
+      if (aiEngineApiKeyInput.trim()) {
+        payload.ai_engine_api_key = aiEngineApiKeyInput.trim()
       }
       if (hfTokenInput.trim()) {
         payload.hf_token = hfTokenInput.trim()
@@ -547,8 +607,10 @@ export function App() {
         setComfyUrlInput(updated.comfyui_url)
         setSegmentSecondsInput(updated.default_segment_seconds)
         setSegmentSeconds(updated.default_segment_seconds)
+        setAiEngineProviderInput(updated.ai_engine_provider || 'lemonade')
         setAiEngineUrlInput(updated.ai_engine_url)
         setAiEngineModelInput(updated.ai_engine_model)
+        setAiEngineApiKeyInput('')
         setHfTokenInput('')
         setCivitaiTokenInput('')
         setSettingsStatusMsg('Settings saved successfully!')
@@ -896,6 +958,22 @@ export function App() {
             </div>
           )}
           <button
+            className={`chip ${copilotOpen ? 'active' : ''}`}
+            style={{ padding: '0.32rem 0.7rem', fontSize: '0.78rem' }}
+            onClick={() => setCopilotOpen((v) => !v)}
+            title="Toggle AI Copilot across Templates, Photo & Video"
+          >
+            🤖 Copilot
+          </button>
+          <button
+            className="btn btn-secondary"
+            style={{ padding: '0.32rem 0.7rem', fontSize: '0.78rem' }}
+            onClick={() => setShowPrioritiesModal(true)}
+            title="Categorize & prioritize models with VRAM & speed estimates"
+          >
+            🎛️ Model Priorities
+          </button>
+          <button
             className="btn btn-secondary"
             style={{ padding: '0.32rem 0.7rem', fontSize: '0.78rem' }}
             onClick={openSettingsModal}
@@ -905,21 +983,42 @@ export function App() {
         </div>
       </header>
 
-      {studioMode === 'photo' ? (
-        <PhotoStudio
-          runs={runs}
-          scratchItems={scratchItems}
-          onAddScratchItem={handleAddScratchItem}
-          onRemoveScratchItem={handleRemoveScratchItem}
-          initialImageUrl={photoInitialImage?.url || null}
-          initialImageLabel={photoInitialImage?.label || null}
-          onSendToVideoStudio={(imageUrl, label) => {
-            setVideoIncomingImage({ url: imageUrl, label })
-            setStudioMode('video')
+      <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
+        <div
+          style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
           }}
-          onRunsUpdated={refreshRuns}
-        />
-      ) : studioMode === 'video' ? (
+        >
+          <div style={{ display: studioMode === 'photo' ? 'contents' : 'none' }}>
+            <PhotoStudio
+              runs={runs}
+              scratchItems={scratchItems}
+              onAddScratchItem={handleAddScratchItem}
+              onRemoveScratchItem={handleRemoveScratchItem}
+              initialImageUrl={photoInitialImage?.url || null}
+              initialImageLabel={photoInitialImage?.label || null}
+              onSendToVideoStudio={(imageUrl, label) => {
+                setVideoIncomingImage({ url: imageUrl, label })
+                setStudioMode('video')
+              }}
+              onRunsUpdated={refreshRuns}
+              photoContextRef={photoContextRef}
+              externalRun={copilotExternalRun}
+              onRequestCopilotPrompt={(prompt, forceAutoPilot) => {
+                setCopilotOpen(true)
+                setCopilotPromptTrigger({ id: Date.now(), prompt, forceAutoPilot })
+              }}
+              copilotOpen={copilotOpen}
+              onToggleCopilot={() => setCopilotOpen((v) => !v)}
+            />
+          </div>
+
+      {studioMode === 'video' ? (
         <VideoStudio
           runs={runs}
           scratchItems={scratchItems}
@@ -978,10 +1077,10 @@ export function App() {
         <aside className="panel">
           <div className="panel-header">
             <div className="panel-title">
-              <span>1. Select Template</span>
+              <span>{leftPanelTab === 'catalog' ? '1. Select Template' : '1. Model Priorities'}</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                  {templates.length} shown
+                  {leftPanelTab === 'catalog' ? `${templates.length} shown` : 'By Category'}
                 </span>
                 <button
                   type="button"
@@ -994,43 +1093,71 @@ export function App() {
                 </button>
               </div>
             </div>
-            <input
-              className="search-input"
-              type="search"
-              placeholder="Search 650+ templates (e.g. z-image, qwen, flux, wan)..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
             <div className="filter-row" style={{ marginBottom: '0.45rem' }}>
-              {[
-                { id: 'favorites', label: `★ Favorites (${counts.favorites || 0})` },
-                { id: 'local', label: `Local (${(counts.ready || 0) + (counts.needs_models || 0)})` },
-                { id: 'ready', label: `Ready Now (${counts.ready || 0})` },
-                { id: 'installed', label: `Installed (${counts.installed || 0})` },
-                { id: 'all', label: `All (${counts.total || 0})` },
-              ].map((tab) => (
-                <button
-                  key={tab.id}
-                  className={`chip ${statusFilter === tab.id ? 'active' : ''}`}
-                  onClick={() => setStatusFilter(tab.id)}
-                >
-                  {tab.label}
-                </button>
-              ))}
+              <button
+                type="button"
+                className={`chip ${leftPanelTab === 'catalog' ? 'active' : ''}`}
+                onClick={() => setLeftPanelTab('catalog')}
+              >
+                📚 Catalog ({counts.total || templates.length})
+              </button>
+              <button
+                type="button"
+                className={`chip ${leftPanelTab === 'priorities' ? 'active' : ''}`}
+                onClick={() => setLeftPanelTab('priorities')}
+              >
+                🎛️ Model Priorities
+              </button>
             </div>
-            <div className="filter-row">
-              {categories.slice(0, 7).map((cat) => (
-                <button
-                  key={cat}
-                  className={`chip ${categoryFilter === cat ? 'active' : ''}`}
-                  onClick={() => setCategoryFilter(cat)}
-                >
-                  {cat.replace(' templates', '')}
-                </button>
-              ))}
-            </div>
+            {leftPanelTab === 'catalog' && (
+              <>
+                <input
+                  className="search-input"
+                  type="search"
+                  placeholder="Search 650+ templates (e.g. z-image, qwen, flux, wan)..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                <div className="filter-row" style={{ marginBottom: '0.45rem' }}>
+                  {[
+                    { id: 'favorites', label: `★ Favorites (${counts.favorites || 0})` },
+                    { id: 'local', label: `Local (${(counts.ready || 0) + (counts.needs_models || 0)})` },
+                    { id: 'ready', label: `Ready Now (${counts.ready || 0})` },
+                    { id: 'installed', label: `Installed (${counts.installed || 0})` },
+                    { id: 'all', label: `All (${counts.total || 0})` },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      className={`chip ${statusFilter === tab.id ? 'active' : ''}`}
+                      onClick={() => setStatusFilter(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="filter-row">
+                  {categories.slice(0, 7).map((cat) => (
+                    <button
+                      key={cat}
+                      className={`chip ${categoryFilter === cat ? 'active' : ''}`}
+                      onClick={() => setCategoryFilter(cat)}
+                    >
+                      {cat.replace(' templates', '')}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
 
+          {leftPanelTab === 'priorities' ? (
+            <div style={{ flex: 1, overflowY: 'auto', padding: '0.65rem' }}>
+              <ModelPrioritiesPanel
+                compact
+                onSelectTemplate={(tid) => setSelectedId(tid)}
+              />
+            </div>
+          ) : (
           <div className="template-list">
             {templates.map((t) => (
               <div
@@ -1099,6 +1226,7 @@ export function App() {
               </div>
             ))}
           </div>
+          )}
         </aside>
         )}
 
@@ -1742,6 +1870,30 @@ export function App() {
         </aside>
       </div>
       )}
+        </div>
+
+        <CopilotSidebar
+          open={copilotOpen}
+          onClose={() => setCopilotOpen(false)}
+          studioMode={studioMode}
+          getPhotoContext={() => (photoContextRef.current ? photoContextRef.current() : null)}
+          externalPromptTrigger={copilotPromptTrigger}
+          onRunStarted={(runId, postProcess, templateTitle) => {
+            setCopilotExternalRun({ id: runId, postProcess, title: templateTitle })
+            refreshRuns()
+          }}
+          onInspectTemplate={(templateId) => {
+            setSelectedId(templateId)
+            setStudioMode('templates')
+          }}
+          onOpenPriorities={() => setShowPrioritiesModal(true)}
+        />
+      </div>
+
+      <ModelPrioritiesModal
+        open={showPrioritiesModal}
+        onClose={() => setShowPrioritiesModal(false)}
+      />
 
       {/* Studio Configuration & Settings Modal */}
       {showSettingsModal && (
@@ -1880,7 +2032,7 @@ export function App() {
                 }}
               >
                 <div style={{ fontWeight: 600, fontSize: '0.88rem' }}>
-                  AI Assistant Engine (Lemonade)
+                  AI Assistant Engine (Strata / Lemonade)
                 </div>
                 {assistantStatus?.online ? (
                   <span style={{ color: 'var(--success)', fontSize: '0.74rem' }}>
@@ -1897,8 +2049,22 @@ export function App() {
               </p>
 
               <div className="field-group" style={{ marginBottom: '0.8rem' }}>
+                <div className="field-label">
+                  <span>AI Engine Provider</span>
+                </div>
+                <select
+                  className="field-input"
+                  value={aiEngineProviderInput}
+                  onChange={(e) => handleAiProviderChange(e.target.value as 'strata' | 'lemonade')}
+                >
+                  <option value="strata">Strata (Local / Gateway Router)</option>
+                  <option value="lemonade">Lemonade (Local Inference)</option>
+                </select>
+              </div>
+
+              <div className="field-group" style={{ marginBottom: '0.8rem' }}>
                 <div className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>Lemonade API Base URL</span>
+                  <span>{aiEngineProviderInput === 'strata' ? 'Strata' : 'Lemonade'} API Base URL</span>
                   {settingsInfo?.is_custom_ai_engine_url ? (
                     <span style={{ color: 'var(--accent)', fontSize: '0.74rem' }}>
                       Custom Override
@@ -1931,7 +2097,7 @@ export function App() {
                 </div>
               </div>
 
-              <div className="field-group">
+              <div className="field-group" style={{ marginBottom: '0.8rem' }}>
                 <div className="field-label">
                   <span>Assistant Vision & Chat Model</span>
                 </div>
@@ -1941,6 +2107,10 @@ export function App() {
                     value={aiEngineModelInput}
                     onChange={(e) => setAiEngineModelInput(e.target.value)}
                   >
+                    {aiEngineProviderInput === 'strata' &&
+                      !assistantStatus.available_models.includes('auto') && (
+                        <option value="auto">auto</option>
+                      )}
                     {assistantStatus.available_models.map((m: string) => (
                       <option key={m} value={m}>
                         {m}
@@ -1951,11 +2121,31 @@ export function App() {
                   <input
                     className="field-input"
                     type="text"
-                    placeholder="Qwen3.8-27B-GGUF-Q4_K_M"
+                    placeholder={aiEngineProviderInput === 'strata' ? 'auto' : 'Qwen3.8-27B-GGUF-Q4_K_M'}
                     value={aiEngineModelInput}
                     onChange={(e) => setAiEngineModelInput(e.target.value)}
                   />
                 )}
+              </div>
+
+              <div className="field-group">
+                <div className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span>AI Engine API Key (Strata / Bearer)</span>
+                  {settingsInfo?.has_ai_engine_api_key ? (
+                    <span style={{ color: 'var(--success)', fontSize: '0.74rem' }}>
+                      Configured ({settingsInfo.ai_engine_api_key_masked})
+                    </span>
+                  ) : (
+                    <span style={{ color: 'var(--text-muted)', fontSize: '0.74rem' }}>Optional for Lemonade</span>
+                  )}
+                </div>
+                <input
+                  className="field-input"
+                  type="password"
+                  placeholder="sk-strata-..."
+                  value={aiEngineApiKeyInput}
+                  onChange={(e) => setAiEngineApiKeyInput(e.target.value)}
+                />
               </div>
             </div>
 

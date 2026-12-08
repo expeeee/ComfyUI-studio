@@ -116,3 +116,14 @@ class ComfyUIClient:
             resp.raise_for_status()
             content_type = resp.headers.get("content-type", "application/octet-stream")
             return resp.content, content_type
+
+    async def free_memory(self, unload_models: bool = True, free_memory: bool = True) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(
+                    f"{self.base_url}/free",
+                    json={"unload_models": unload_models, "free_memory": free_memory},
+                )
+        except Exception:
+            pass
+

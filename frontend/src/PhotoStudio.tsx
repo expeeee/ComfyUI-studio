@@ -6,6 +6,7 @@ import {
   RunRecord,
   ScratchItem,
 } from './api'
+import { CopilotPhotoContext } from './CopilotSidebar'
 import { Model3DViewer } from './Model3DViewer'
 
 export interface PhotoLayer {
@@ -43,6 +44,7 @@ interface ChatTurn {
   id: string
   role: 'user' | 'assistant'
   text: string
+  imageUrl?: string | null
   plan?: AssistantPlan | null
   runId?: string | null
 }
@@ -82,6 +84,11 @@ interface PhotoStudioProps {
   initialImageLabel?: string | null
   onSendToVideoStudio: (imageUrl: string, label: string) => void
   onRunsUpdated: () => void
+  photoContextRef?: React.MutableRefObject<(() => CopilotPhotoContext | null) | null>
+  externalRun?: { id: string; postProcess: string; title?: string } | null
+  onRequestCopilotPrompt?: (prompt: string, forceAutoPilot?: boolean) => void
+  copilotOpen?: boolean
+  onToggleCopilot?: () => void
 }
 
 const imageCache = new Map<string, HTMLImageElement>()
@@ -334,6 +341,11 @@ export function PhotoStudio({
   initialImageLabel,
   onSendToVideoStudio,
   onRunsUpdated,
+  photoContextRef,
+  externalRun,
+  onRequestCopilotPrompt,
+  copilotOpen,
+  onToggleCopilot,
 }: PhotoStudioProps) {
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -409,10 +421,15 @@ export function PhotoStudio({
   )
 
   // AI Copilot & Run tracking state
+  const [assistantProvider, setAssistantProvider] = useState<'strata' | 'lemonade'>('lemonade')
   const [assistantOnline, setAssistantOnline] = useState<boolean | null>(null)
   const [assistantModel, setAssistantModel] = useState<string>('Qwen3.8-27B-GGUF-Q4_K_M')
   const [autoPilot, setAutoPilot] = useState(true)
   const [chatInput, setChatInput] = useState('')
+  const [blankCanvasPrompt, setBlankCanvasPrompt] = useState('')
+  const [chatAttachedImageB64, setChatAttachedImageB64] = useState<string | null>(null)
+  const [chatAttachedImageName, setChatAttachedImageName] = useState<string | null>(null)
+  const chatFileInputRef = useRef<HTMLInputElement | null>(null)
   const [chatBusy, setChatBusy] = useState(false)
   const [chatTurns, setChatTurns] = useState<ChatTurn[]>([
     {
@@ -546,15 +563,45 @@ export function PhotoStudio({
     }
   }
 
-  useEffect(() => {
+  const refreshAssistantStatus = useCallback(() => {
     fetch('/api/assistant/status')
       .then((r) => r.json())
       .then((d) => {
         setAssistantOnline(Boolean(d.online))
+        if (d.provider === 'strata' || d.provider === 'lemonade') {
+          setAssistantProvider(d.provider)
+        }
         if (d.active_model) setAssistantModel(d.active_model)
       })
       .catch(() => setAssistantOnline(false))
   }, [])
+
+  useEffect(() => {
+    refreshAssistantStatus()
+  }, [refreshAssistantStatus])
+
+  useEffect(() => {
+    if (!externalRun?.id) return
+    setActivePostProcess(externalRun.postProcess || 'replace_canvas')
+    setActiveRunId(externalRun.id)
+    setStatusBanner(`Running ${externalRun.title || externalRun.id}...`)
+  }, [externalRun])
+
+  const handleSwitchAssistantProvider = async (nextProvider: 'strata' | 'lemonade') => {
+    setAssistantProvider(nextProvider)
+    try {
+      await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ai_engine_provider: nextProvider,
+          ai_engine_url: '',
+          ai_engine_model: '',
+        }),
+      })
+      refreshAssistantStatus()
+    } catch {}
+  }
 
   useEffect(() => {
     if (initialImageUrl) {
@@ -1132,6 +1179,18 @@ export function PhotoStudio({
     return currentRevision?.dataUrl || null
   }
 
+  if (photoContextRef) {
+    photoContextRef.current = () => ({
+      canvas_image_b64: getEffectiveInputDataUrl(),
+      second_image_b64: secondImageB64,
+      has_mask: hasMask,
+      mask_bbox_hint: getMaskBoundingBoxHint(),
+      loadImageOntoCanvas: (b64: string, name: string) => {
+        pushRevision(b64, name, { mode: 'new_doc' })
+      },
+    })
+  }
+
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>, forceNewLayer = false) => {
     const file = e.target.files?.[0]
     if (!file) return
@@ -1452,15 +1511,49 @@ export function PhotoStudio({
     a.click()
   }
 
-  const handleSendChat = async (overrideMessage?: string) => {
-    const msg = (overrideMessage ?? chatInput).trim()
+  const handleChatPhotoAttach = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setChatAttachedImageB64(reader.result)
+        setChatAttachedImageName(file.name)
+      }
+    }
+    reader.readAsDataURL(file)
+  }
+
+  const handleSendChat = async (overrideMessage?: string, forceAutoPilot?: boolean) => {
+    const rawMsg = (overrideMessage ?? chatInput).trim()
+    const attachedB64 = overrideMessage ? null : chatAttachedImageB64
+    const attachedName = overrideMessage ? null : chatAttachedImageName
+    const msg = rawMsg || (attachedB64 ? 'Edit or analyze this attached photo' : '')
     if (!msg || chatBusy) return
-    if (!overrideMessage) setChatInput('')
+    if (!overrideMessage) {
+      setChatInput('')
+      setChatAttachedImageB64(null)
+      setChatAttachedImageName(null)
+    }
+
+    const existingCanvasB64 = getEffectiveInputDataUrl()
+    let effectiveCanvasB64 = existingCanvasB64
+    let effectiveSecondB64 = secondImageB64
+    if (attachedB64) {
+      if (!existingCanvasB64) {
+        effectiveCanvasB64 = attachedB64
+        pushRevision(attachedB64, attachedName || 'Attached Photo', { mode: 'new_doc' })
+      } else {
+        effectiveSecondB64 = attachedB64
+      }
+    }
 
     const userTurn: ChatTurn = {
       id: `u-${Date.now()}`,
       role: 'user',
       text: msg,
+      imageUrl: attachedB64,
     }
     setChatTurns((prev) => [...prev, userTurn])
     setChatBusy(true)
@@ -1469,11 +1562,11 @@ export function PhotoStudio({
       const payload = {
         message: msg,
         history: chatTurns.slice(-4).map((t) => ({ role: t.role, content: t.text })),
-        canvas_image_b64: getEffectiveInputDataUrl(),
-        second_image_b64: secondImageB64,
+        canvas_image_b64: effectiveCanvasB64,
+        second_image_b64: effectiveSecondB64,
         has_mask: hasMask,
         mask_bbox_hint: getMaskBoundingBoxHint(),
-        auto_pilot: autoPilot,
+        auto_pilot: forceAutoPilot ?? autoPilot,
       }
       const res = await fetch('/api/assistant/chat', {
         method: 'POST',
@@ -1681,6 +1774,13 @@ export function PhotoStudio({
         accept="image/*"
         style={{ display: 'none' }}
         onChange={handleSecondImageUpload}
+      />
+      <input
+        ref={chatFileInputRef}
+        type="file"
+        accept="image/*"
+        style={{ display: 'none' }}
+        onChange={handleChatPhotoAttach}
       />
 
       {/* FAR-LEFT DOCK: Compact Toolset Switcher + Minimize Toggle */}
@@ -3232,11 +3332,11 @@ export function PhotoStudio({
             )}
             <button
               type="button"
-              className={`chip ${rightCopilotOpen ? 'active' : ''}`}
-              onClick={() => setRightCopilotOpen((v) => !v)}
+              className={`chip ${(onToggleCopilot ? copilotOpen : rightCopilotOpen) ? 'active' : ''}`}
+              onClick={() => (onToggleCopilot ? onToggleCopilot() : setRightCopilotOpen((v) => !v))}
               title="Toggle AI Copilot Sidebar"
             >
-              🤖 {rightCopilotOpen ? 'Hide Copilot »' : '« AI Copilot'}
+              🤖 {(onToggleCopilot ? copilotOpen : rightCopilotOpen) ? 'Hide Copilot »' : '« AI Copilot'}
             </button>
           </div>
         </div>
@@ -3407,6 +3507,52 @@ export function PhotoStudio({
                   Browse Recent Generations
                 </button>
               </div>
+              <div style={{ display: 'flex', gap: 6, marginBottom: '0.65rem' }}>
+                <input
+                  type="text"
+                  value={blankCanvasPrompt}
+                  onChange={(e) => setBlankCanvasPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && blankCanvasPrompt.trim() && !chatBusy) {
+                      const p = blankCanvasPrompt.trim()
+                      setBlankCanvasPrompt('')
+                      if (onRequestCopilotPrompt) {
+                        onRequestCopilotPrompt(p, false)
+                      } else {
+                        handleSendChat(p, true)
+                      }
+                    }
+                  }}
+                  placeholder="Describe an image to generate on blank canvas..."
+                  style={{
+                    flex: 1,
+                    fontSize: '0.76rem',
+                    padding: '0.45rem 0.65rem',
+                    borderRadius: 6,
+                    border: '1px solid rgba(99, 102, 241, 0.45)',
+                    background: '#0f172a',
+                    color: 'var(--text-main)',
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={chatBusy || !blankCanvasPrompt.trim()}
+                  onClick={() => {
+                    const p = blankCanvasPrompt.trim()
+                    if (!p) return
+                    setBlankCanvasPrompt('')
+                    if (onRequestCopilotPrompt) {
+                      onRequestCopilotPrompt(p, false)
+                    } else {
+                      handleSendChat(p, true)
+                    }
+                  }}
+                  style={{ fontSize: '0.76rem', whiteSpace: 'nowrap' }}
+                >
+                  {chatBusy ? '⏳ Generating...' : '✨ Generate'}
+                </button>
+              </div>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
                   type="text"
@@ -3507,8 +3653,8 @@ export function PhotoStudio({
         </div>
       </main>
 
-      {/* MINIMIZABLE RIGHT PANEL: AI Copilot Chat & Automatic Model Router */}
-      {rightCopilotOpen && (
+      {/* MINIMIZABLE RIGHT PANEL: AI Copilot Chat & Automatic Model Router (fallback if not hosted globally) */}
+      {!onToggleCopilot && rightCopilotOpen && (
         <aside
           style={{
             width: 340,
@@ -3529,9 +3675,30 @@ export function PhotoStudio({
               gap: '0.45rem',
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>🤖 Lemonade AI Copilot</div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+              <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>
+                🤖 {assistantProvider === 'strata' ? 'Strata' : 'Lemonade'} Copilot
+              </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <select
+                  value={assistantProvider}
+                  onChange={(e) =>
+                    handleSwitchAssistantProvider(e.target.value as 'strata' | 'lemonade')
+                  }
+                  title="Switch AI Assistant Provider (Strata / Lemonade)"
+                  style={{
+                    fontSize: '0.68rem',
+                    padding: '0.12rem 0.35rem',
+                    borderRadius: 6,
+                    border: '1px solid var(--border)',
+                    background: '#0f172a',
+                    color: 'var(--text-main)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <option value="strata">Strata</option>
+                  <option value="lemonade">Lemonade</option>
+                </select>
                 <span
                   style={{
                     fontSize: '0.66rem',
@@ -3677,6 +3844,20 @@ export function PhotoStudio({
                   border: '1px solid var(--border)',
                 }}
               >
+                {turn.imageUrl && (
+                  <img
+                    src={turn.imageUrl}
+                    alt="Attached"
+                    style={{
+                      display: 'block',
+                      maxWidth: '100%',
+                      maxHeight: 140,
+                      borderRadius: 6,
+                      marginBottom: '0.35rem',
+                      objectFit: 'contain',
+                    }}
+                  />
+                )}
                 <div>{turn.text}</div>
                 {turn.plan && turn.plan.action === 'execute' && turn.plan.template_id && (
                   <div
@@ -3716,6 +3897,50 @@ export function PhotoStudio({
             )}
           </div>
 
+          {chatAttachedImageB64 && (
+            <div
+              style={{
+                padding: '0.35rem 0.6rem',
+                borderTop: '1px solid var(--border)',
+                background: 'rgba(30, 41, 59, 0.65)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.5rem',
+                fontSize: '0.72rem',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', minWidth: 0 }}>
+                <img
+                  src={chatAttachedImageB64}
+                  alt="Attached preview"
+                  style={{ width: 28, height: 28, borderRadius: 4, objectFit: 'cover' }}
+                />
+                <span
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    color: '#cbd5e1',
+                  }}
+                >
+                  {chatAttachedImageName || 'Attached photo'}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="chip"
+                style={{ padding: '0.08rem 0.35rem', fontSize: '0.68rem' }}
+                onClick={() => {
+                  setChatAttachedImageB64(null)
+                  setChatAttachedImageName(null)
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -3726,15 +3951,25 @@ export function PhotoStudio({
               borderTop: '1px solid var(--border)',
               display: 'flex',
               gap: '0.35rem',
+              alignItems: 'center',
             }}
           >
+            <button
+              type="button"
+              className="chip"
+              title="Attach Photo to chat"
+              onClick={() => chatFileInputRef.current?.click()}
+              style={{ padding: '0.38rem 0.5rem', fontSize: '0.76rem', flexShrink: 0 }}
+            >
+              📎
+            </button>
             <input
               type="text"
               className="search-input"
               placeholder={
                 hasMask
                   ? 'Describe what to put in selection/box...'
-                  : 'Ask Copilot to edit, isolate, make 3D...'
+                  : 'Ask Copilot to generate, edit, or attach photo...'
               }
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
@@ -3743,7 +3978,7 @@ export function PhotoStudio({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={chatBusy || !chatInput.trim()}
+              disabled={chatBusy || (!chatInput.trim() && !chatAttachedImageB64)}
               style={{ fontSize: '0.76rem', padding: '0.38rem 0.7rem' }}
             >
               Send

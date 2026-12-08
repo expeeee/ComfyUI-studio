@@ -420,6 +420,7 @@ class TemplateCatalogInspector:
         available_nodes: set[str] | None = None,
         installed_ids: set[str] | None = None,
         favorite_ids: set[str] | None = None,
+        category_type: str | None = None,
     ) -> TemplateSummary:
         tid = raw_entry["name"]
         open_source = raw_entry.get("openSource", True) is not False
@@ -457,12 +458,36 @@ class TemplateCatalogInspector:
         thumb_path = self.find_thumbnail_file(tid)
         thumb_url = f"/api/templates/{tid}/thumbnail" if thumb_path else None
 
+        # Determine true output modality (raw_entry["mediaType"] in index.json is the thumbnail's format!)
+        out_media_type = (
+            io_outputs[0].get("mediaType")
+            if io_outputs and isinstance(io_outputs[0], dict)
+            else None
+        )
+        tid_lower = tid.lower()
+        if tid_lower.startswith("video_"):
+            resolved_media_type = "video"
+        elif tid_lower.startswith("3d_"):
+            resolved_media_type = "3d"
+        elif tid_lower.startswith("audio_"):
+            resolved_media_type = "audio"
+        elif tid_lower.startswith("llm_"):
+            resolved_media_type = "llm"
+        elif tid_lower.startswith("image_"):
+            resolved_media_type = "image"
+        elif category_type in ("image", "video", "audio", "3d", "llm"):
+            resolved_media_type = category_type
+        elif out_media_type in ("image", "video", "audio", "3d"):
+            resolved_media_type = out_media_type
+        else:
+            resolved_media_type = raw_entry.get("mediaType") or "image"
+
         return TemplateSummary(
             id=tid,
             title=raw_entry.get("title") or tid,
             description=raw_entry.get("description") or "",
             category=category_title,
-            media_type=raw_entry.get("mediaType") or "image",
+            media_type=resolved_media_type,
             media_subtype=raw_entry.get("mediaSubtype") or "png",
             tags=raw_entry.get("tags") or [],
             model_families=raw_entry.get("models") or [],
@@ -496,6 +521,7 @@ class TemplateCatalogInspector:
         seen_ids: set[str] = set()
         for cat in index_data:
             cat_title = cat.get("title") or cat.get("category") or "General"
+            cat_type = cat.get("type") or cat.get("mediaType")
             for entry in cat.get("templates", []):
                 tid = entry.get("name")
                 if not tid or tid in seen_ids:
@@ -508,6 +534,7 @@ class TemplateCatalogInspector:
                         available_nodes=available_nodes,
                         installed_ids=installed_ids,
                         favorite_ids=favorite_ids,
+                        category_type=cat_type,
                     )
                 )
         return results
@@ -521,6 +548,7 @@ class TemplateCatalogInspector:
     ) -> TemplateSummary:
         for cat in self._load_index():
             cat_title = cat.get("title") or cat.get("category") or "General"
+            cat_type = cat.get("type") or cat.get("mediaType")
             for entry in cat.get("templates", []):
                 if entry.get("name") == template_id:
                     return self.inspect_template(
@@ -529,5 +557,6 @@ class TemplateCatalogInspector:
                         available_nodes=available_nodes,
                         installed_ids=installed_ids,
                         favorite_ids=favorite_ids,
+                        category_type=cat_type,
                     )
         raise KeyError(f"Template '{template_id}' not found in catalog")

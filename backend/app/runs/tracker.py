@@ -91,6 +91,7 @@ class RunExecutionTracker:
         self.comfy = comfy
         self.cfg = cfg
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._last_template_id: str | None = None
 
     async def start_run(
         self,
@@ -112,6 +113,9 @@ class RunExecutionTracker:
             }
         )
         try:
+            if self._last_template_id is not None and self._last_template_id != template_id:
+                await self.comfy.free_memory(unload_models=True, free_memory=True)
+            self._last_template_id = template_id
             submit_res = await self.comfy.submit_prompt(api_prompt, client_id=client_id)
             prompt_id = submit_res.get("prompt_id")
             if not prompt_id:
@@ -494,6 +498,7 @@ class RunExecutionTracker:
             return
 
     async def _poll_history_until_done(self, run_id: str, prompt_id: str) -> None:
+        missing_from_queue_checks = 0
         while True:
             cur = self.db.get_run(run_id)
             if not cur or cur["status"] in ("completed", "failed", "cancelled"):
@@ -525,6 +530,33 @@ class RunExecutionTracker:
                         completed_at=time.time(),
                     )
                     return
+
+                # Check if the job is still present in ComfyUI's active or pending queue
+                queue_data = await self.comfy.get_queue()
+                running = queue_data.get("queue_running") or []
+                pending = queue_data.get("queue_pending") or []
+                in_running = any(isinstance(item, list) and len(item) > 1 and item[1] == prompt_id for item in running)
+                in_pending = any(isinstance(item, list) and len(item) > 1 and item[1] == prompt_id for item in pending)
+                if in_running and cur.get("status") == "queued":
+                    self.db.update_run(run_id, status="running")
+                    missing_from_queue_checks = 0
+                elif in_running or in_pending:
+                    missing_from_queue_checks = 0
+                else:
+                    # Double-check history once more in case it finished right before get_queue()
+                    hist_retry = await self.comfy.get_history(prompt_id)
+                    if prompt_id in hist_retry:
+                        continue
+                    missing_from_queue_checks += 1
+                    created_at = float(cur.get("created_at") or 0.0)
+                    if missing_from_queue_checks >= 2 and (time.time() - created_at) > 5.0:
+                        self.db.update_run(
+                            run_id,
+                            status="failed",
+                            error="Job is no longer in ComfyUI queue",
+                            completed_at=time.time(),
+                        )
+                        return
             except Exception:
                 pass
             await asyncio.sleep(0.8)

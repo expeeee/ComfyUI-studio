@@ -115,11 +115,19 @@ export interface SettingsInfo {
   default_comfyui_url: string
   is_custom_comfyui_url: boolean
   default_segment_seconds: number
+  ai_engine_provider: 'strata' | 'lemonade'
+  default_ai_engine_provider: 'strata' | 'lemonade'
   ai_engine_url: string
   default_ai_engine_url: string
   is_custom_ai_engine_url: boolean
   ai_engine_model: string
   default_ai_engine_model: string
+  strata_default_url?: string
+  strata_default_model?: string
+  lemonade_default_url?: string
+  lemonade_default_model?: string
+  has_ai_engine_api_key?: boolean
+  ai_engine_api_key_masked?: string
   models_root: string
   data_dir: string
   has_hf_token: boolean
@@ -133,8 +141,61 @@ export interface UpdateSettingsPayload {
   civitai_token?: string
   comfyui_url?: string
   default_segment_seconds?: number
+  ai_engine_provider?: 'strata' | 'lemonade'
   ai_engine_url?: string
   ai_engine_model?: string
+  ai_engine_api_key?: string
+}
+
+export interface MemoryModelRequirement {
+  name: string
+  directory: string
+  installed: boolean
+  size_bytes: number
+  size_gb: number | null
+}
+
+export interface AssistantMemoryPlan {
+  template_id: string
+  template_title: string
+  status: string
+  already_loaded?: boolean
+  verified_runs?: number
+  failed_runs?: number
+  models: MemoryModelRequirement[]
+  missing_models: string[]
+  total_model_gb: number
+  comfy_online: boolean
+  gpu_name: string | null
+  vram_total_gb: number
+  vram_free_gb: number
+  ram_total_gb: number
+  ram_free_gb: number
+  strategy: 'full_vram' | 'hybrid_vram_ram_offload' | 'missing_models' | 'insufficient_memory'
+  feasibility: 'ok' | 'ok_offload' | 'missing_models' | 'insufficient'
+  recommend_free_vram: boolean
+  speed_label?: string | null
+  estimated_vram_gb?: number
+  note: string
+}
+
+export interface ModelPriorityItem {
+  template_id: string
+  title: string
+  rank: number
+  estimated_vram_gb: number
+  speed_tier: string
+  speed_label: string
+  installed: boolean
+  already_loaded: boolean
+  verified_runs: number
+  failed_runs: number
+}
+
+export interface ModelPriorityCategory {
+  category: string
+  label: string
+  models: ModelPriorityItem[]
 }
 
 export interface AssistantPlan {
@@ -147,10 +208,13 @@ export interface AssistantPlan {
 export interface AssistantChatResponse {
   reply: string
   plan: AssistantPlan
+  memory_plan?: AssistantMemoryPlan | null
+  alternatives?: AssistantMemoryPlan[]
   auto_executed: boolean
   run: RunRecord | null
   uploaded_filename: string | null
   ai_engine_model: string
+  ai_engine_provider?: 'strata' | 'lemonade'
 }
 
 export interface VideoMetadata {

@@ -273,3 +273,116 @@ async def test_assistant_routing_and_3d_pipeline_graph() -> None:
         m_data = chat_mask.json()
         assert m_data["plan"]["post_process"] == "feathered_mask_composite"
 
+
+@pytest.mark.asyncio
+async def test_strata_lemonade_settings_and_blank_canvas_chat() -> None:
+    import httpx
+    from app.main import app
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Switch to Strata with sk-strata-... key
+        upd = await client.post(
+            "/api/settings",
+            json={
+                "ai_engine_provider": "strata",
+                "ai_engine_url": "http://127.0.0.1:9099/v1",
+                "ai_engine_model": "auto",
+                "ai_engine_api_key": "sk-strata-testkey1234567890",
+            },
+        )
+        assert upd.status_code == 200
+        s = upd.json()
+        assert s["ai_engine_provider"] == "strata"
+        assert s["has_ai_engine_api_key"] is True
+        assert s["ai_engine_api_key_masked"].startswith("sk-strat")
+        assert s["ai_engine_api_key_masked"].endswith("7890")
+
+        # Blank-canvas text prompt should route to text-to-image
+        blank_chat = await client.post(
+            "/api/assistant/chat",
+            json={
+                "message": "A sunlit modern organic living room with oak floors",
+                "auto_pilot": False,
+            },
+        )
+        assert blank_chat.status_code == 200
+        b_data = blank_chat.json()
+        assert b_data["ai_engine_provider"] == "strata"
+        assert b_data["plan"]["action"] == "execute"
+        assert b_data["plan"]["template_id"] in ("image_z_image_turbo", "image_krea2_turbo_t2i")
+        assert b_data["plan"]["post_process"] == "replace_canvas"
+        assert b_data["memory_plan"] is not None
+        assert b_data["memory_plan"]["strategy"] in (
+            "full_vram",
+            "hybrid_vram_ram_offload",
+            "missing_models",
+            "insufficient_memory",
+        )
+        assert b_data["memory_plan"]["ram_total_gb"] > 0
+
+        # Verify warm-model preference in deterministic_route
+        from app.assistant.router import deterministic_route
+
+        warm_t2i = deterministic_route(
+            "Generate a futuristic city",
+            has_image=False,
+            has_mask=False,
+            warm_template_id="image_krea2_turbo_t2i",
+        )
+        assert warm_t2i["template_id"] == "image_krea2_turbo_t2i"
+        assert isinstance(b_data.get("alternatives"), list)
+        assert len(b_data["alternatives"]) >= 1
+
+        # Verify reliability-based routing avoids failed templates in favor of working ones
+        rel_edit = deterministic_route(
+            "Make the sky sunset orange",
+            has_image=True,
+            has_mask=False,
+            reliability={
+                "image_qwen_image_edit_2509": {"completed": 0, "failed": 2, "last_status": "failed"},
+                "image_qwen_image_2_1_image_edit": {"completed": 3, "failed": 0, "last_status": "completed"},
+            },
+        )
+        assert rel_edit["template_id"] == "image_qwen_image_2_1_image_edit"
+
+        # Verify VAEDecode -> VAEDecodeTiled VRAM optimization
+        from app.assistant.router import apply_vram_optimizations
+
+        sample_graph = {
+            "433:8": {"class_type": "VAEDecode", "inputs": {"samples": ["433:3", 0], "vae": ["433:39", 0]}}
+        }
+        apply_vram_optimizations(sample_graph, available_nodes={"VAEDecodeTiled"})
+        assert sample_graph["433:8"]["class_type"] == "VAEDecodeTiled"
+        assert sample_graph["433:8"]["inputs"]["tile_size"] == 384
+
+        # Verify categorized model priorities GET / POST
+        prio_get = await client.get("/api/assistant/priorities")
+        assert prio_get.status_code == 200
+        cats = prio_get.json()["categories"]
+        cat_ids = {c["category"] for c in cats}
+        assert {"image_edit", "text_to_image", "image_to_video", "text_to_video"}.issubset(cat_ids)
+
+        prio_post = await client.post(
+            "/api/assistant/priorities",
+            json={"priorities": {"text_to_image": ["image_krea2_turbo_t2i", "image_z_image_turbo"]}},
+        )
+        assert prio_post.status_code == 200
+        assert prio_post.json()["priorities"]["text_to_image"][0] == "image_krea2_turbo_t2i"
+
+        # Reset priorities back to defaults
+        await client.post("/api/assistant/priorities", json={"priorities": {}})
+
+        # Switch back to Lemonade
+        upd2 = await client.post(
+            "/api/settings",
+            json={
+                "ai_engine_provider": "lemonade",
+                "ai_engine_url": "",
+                "ai_engine_model": "",
+                "ai_engine_api_key": "",
+            },
+        )
+        assert upd2.status_code == 200
+        assert upd2.json()["ai_engine_provider"] == "lemonade"
+
